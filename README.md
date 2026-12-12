@@ -1,65 +1,62 @@
 <div align="center">
-  <h1>🎨 PixelToPieces</h1>
-  <p><em>Turn your wild pixels into physical masterpieces!</em></p>
-  
-  [![Next.js](https://img.shields.io/badge/Next.js-15.0-black?style=for-the-badge&logo=next.js)](https://nextjs.org/)
+  <h1>PixelToPieces</h1>
+  <p><em>An open-source web app for customising and ordering printed products, from business cards and letterheads to flyers and envelopes.</em></p>
+
   [![Contributions Welcome](https://img.shields.io/badge/Contributions-Welcome-brightgreen.svg?style=for-the-badge)](CONTRIBUTING.md)
-  [![License](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](LICENSE)
+  [![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=for-the-badge&logo=docker&logoColor=white)](docker-compose.yml)
 </div>
 
 ---
 
-## 🌟 What is PixelToPieces?
+## Tech Stack
 
-**PixelToPieces** is an open-source, modern web application that lets users customize and order their favorite printed products—from business cards and snappy t-shirts to mugs and custom rainwear! 
-
-Built with the lightning-fast **Next.js App Router** and styled with sleek, custom **Glassmorphism CSS**, this project aims to be the gold standard for open-source e-commerce storefronts.
-
-## ✨ Features That Will Wow You
-
-- **Sleek UI/UX**: Gorgeous gradients, glass blurs, and micro-animations that make the app feel alive.
-- **Lightning Fast**: Server components and optimized assets mean zero waiting time.
-- **Fully Responsive**: Looks stunning whether you're on a massive 4K monitor or a smartphone.
-- **Plug-and-Play Architecture**: Designed from the ground up to be easily extensible for open-source hackers!
+- **Frontend (`apps/web`):** React, TypeScript, Vite, React Router, Tailwind CSS, Lucide React
+- **Backend (`apps/api`):** Node.js, Express, TypeScript, Prisma, PostgreSQL, Redis, MinIO, MailHog, Sharp, PDFKit, Razorpay, Zod
+- **Infrastructure:** Docker & Docker Compose
 
 ---
 
-## 🚀 Jump In! (Quick Start)
+## Quick Start (Docker Compose)
 
-Want to see the magic on your local machine? It's as easy as pie 🥧:
-
-1. **Clone the repo:**
+1. **Clone the repository:**
    ```bash
-   git clone https://github.com/yourusername/pixeltopieces.git
+   git clone https://github.com/sabeenaviklar/pixeltopieces.git
    cd pixeltopieces
    ```
 
-2. **Install the magic spells (dependencies):**
+2. **Create your environment file:**
    ```bash
-   npm install
+   cp .env.example .env
    ```
 
-3. **Ignite the engines:**
+3. **Start all services:**
    ```bash
-   npm run dev
+   docker compose up -d --build
    ```
 
-4. **Behold the beauty:** Open [http://localhost:3000](http://localhost:3000) and prepare to be amazed!
+4. **Run database migrations and seed the catalog (first run):**
+   ```bash
+   docker compose exec backend_api npx prisma migrate deploy
+   docker compose exec backend_api npx prisma db seed
+   ```
+
+5. **Open the app:**
+   - **Frontend:** http://localhost:13001
+   - **Backend API:** http://localhost:13000
+   - **MinIO Console:** http://localhost:19001
+   - **MailHog Web UI:** http://localhost:18025
 
 ---
 
-## 🤝 For ❤️ Contributors!  
+## Project Structure
 
-**You don't need to be an expert to contribute!** Whether you're fixing a tiny typo, adding a completely new feature, squashing bugs, or improving our UI, we want **YOU**. 🫵
+- `apps/web` — React + Vite storefront & product configurator
+- `apps/api` — Express API, Prisma schema/migrations/seed, pre-flight & imposition services
+- `docker-compose.yml` — Full local stack (Postgres, Redis, MinIO, MailHog, API, Frontend)
+- `docs/` — Architecture notes, specs, and development docs
 
-### How you can you work :
-- 🐛 **Find a bug?** Open an issue and let us know!
-- 💅 **Have a design idea?** We love fresh UI/UX perspectives.
-- 💻 **Love writing code?** Check out our open issues labeled `good first issue`!
-- 📖 **Documentation:** Help us make these docs even better.
+---
 
-Read our friendly [**Contributing Guidelines**](CONTRIBUTING.md) to get started on your first Pull Request!
+## Contributing
 
-## 📝 License
-
-This project is licensed under the **MIT License**. Build with it, learn from it, and share it with the world! 🌍
+Contributions are welcome! Check out [CONTRIBUTING.md](CONTRIBUTING.md) and open issues labeled `good first issue`.
