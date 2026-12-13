@@ -72,8 +72,23 @@ export default function LayersPanel({
                                         <span className="block truncate text-xs font-semibold text-gray-900">
                                             {layer.name}
                                         </span>
-                                        <span className="text-[10px] uppercase tracking-wide text-gray-400">
-                                            {layer.type}
+                                        <span className="inline-flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-gray-400">
+                                            <span>{layer.type}</span>
+                                            {layer.role === 'imported-design' && (
+                                                <span className="rounded bg-slate-100 px-1 py-0.2 font-semibold text-slate-600">
+                                                    Imported
+                                                </span>
+                                            )}
+                                            {layer.role === 'ocr-text' && (
+                                                <span className="rounded bg-emerald-100 px-1 py-0.2 font-semibold text-emerald-700">
+                                                    OCR
+                                                </span>
+                                            )}
+                                            {layer.role === 'extracted-logo' && (
+                                                <span className="rounded bg-indigo-100 px-1 py-0.2 font-semibold text-indigo-700">
+                                                    Logo
+                                                </span>
+                                            )}
                                         </span>
                                     </button>
 

@@ -62,6 +62,21 @@ async function blobToDataUrl(blob: Blob): Promise<string> {
 }
 
 /**
+ * Normalize legacy `backgroundColor` keys onto Fabric v6 `background` before `loadFromJSON`.
+ */
+export function normalizeFabricJsonBackground(
+    designJson: Record<string, unknown>,
+): Record<string, unknown> {
+    if (!designJson.background && typeof designJson.backgroundColor === 'string') {
+        return {
+            ...designJson,
+            background: designJson.backgroundColor,
+        };
+    }
+    return designJson;
+}
+
+/**
  * Render a serialized Fabric design JSON to an exact 300 DPI PNG Blob via offscreen StaticCanvas.
  */
 export async function renderDesignToPngBlob(
@@ -82,7 +97,7 @@ export async function renderDesignToPngBlob(
     });
 
     try {
-        await staticCanvas.loadFromJSON(designJson);
+        await staticCanvas.loadFromJSON(normalizeFabricJsonBackground(designJson));
 
         if (!staticCanvas.backgroundColor) {
             staticCanvas.backgroundColor = '#ffffff';

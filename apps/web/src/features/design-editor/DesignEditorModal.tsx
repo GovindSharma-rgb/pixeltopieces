@@ -14,11 +14,17 @@ import {
     AlertTriangle,
     CheckCircle2,
     Download,
+    FileImage,
     ImagePlus,
+    LayoutTemplate,
     Loader2,
     Minus as LineIcon,
+    PanelLeft,
     Save,
+    ScanText,
+    Scissors,
     ShieldCheck,
+    SlidersHorizontal,
     Square,
     Trash2,
     Triangle as TriangleIcon,
@@ -26,6 +32,22 @@ import {
     Circle as CircleIcon,
     X,
 } from 'lucide-react';
+
+import { prepareImportedDesignAsset } from './designImport.ts';
+import { maskRegionsToDataUrl, type CropRect } from './imageProcessing.ts';
+import LogoExtractorModal, { type LogoModalMode } from './LogoExtractorModal.tsx';
+import {
+    filterCandidatesAgainstExistingText,
+    mapImageBboxToCanvas,
+} from './ocrGeometry.ts';
+import {
+    runOcrExtraction,
+    type OcrContrastMode,
+    type OcrScanMode,
+} from './ocrService.ts';
+import OcrReviewModal from './OcrReviewModal.tsx';
+import type { SampleDesignItem } from './sampleDesigns.ts';
+import TemplatePickerModal from './TemplatePickerModal.tsx';
 
 import {
     getDisplayCanvasSize,
@@ -36,6 +58,7 @@ import {
 } from './dimensions';
 import {
     hasVisibleArtwork,
+    normalizeFabricJsonBackground,
     renderDesignToPngBlob,
     runPreflightCheck,
     uploadArtworkBlob,
@@ -47,15 +70,20 @@ import PropertiesPanel from './PropertiesPanel';
 import useEditorHistory from './useEditorHistory';
 import type {
     AlignAction,
+    DesignFitMode,
     EditorDocument,
     EditorLayer,
+    EditorObjectRole,
     EditorSavePayload,
     EditorSide,
     LayerOrderAction,
+    OcrDetectedLine,
+    OcrProgressState,
     PrintGuideVisibility,
     ProductDimensions,
     SelectedObjectStyle,
     ShapeKind,
+    TemplateDefinition,
 } from './types';
 
 interface DesignEditorModalProps {
@@ -75,9 +103,11 @@ interface DesignEditorModalProps {
 
 type EditorObject = FabricObject & {
     editorId?: string;
+    editorName?: string;
+    editorRole?: EditorObjectRole;
 };
 
-const SERIALIZED_PROPS = ['editorId'];
+const SERIALIZED_PROPS = ['editorId', 'editorName', 'editorRole'];
 
 const DEFAULT_STYLE: SelectedObjectStyle = {
     kind: 'none',
@@ -105,6 +135,41 @@ const createEditorId = () => {
     return `editor-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 };
 
+function readLogoImageFileAsDataUrl(file: File): Promise<string> {
+    const allowedTypes = ['image/png', 'image/jpeg', 'image/svg+xml'];
+    const lowerName = file.name.toLowerCase();
+    const hasValidExt =
+        lowerName.endsWith('.png') ||
+        lowerName.endsWith('.jpg') ||
+        lowerName.endsWith('.jpeg') ||
+        lowerName.endsWith('.svg');
+
+    if (!allowedTypes.includes(file.type) && !hasValidExt) {
+        return Promise.reject(
+            new Error('Please upload a PNG, JPG, JPEG, or SVG logo/image.'),
+        );
+    }
+    if (file.size > 10 * 1024 * 1024) {
+        return Promise.reject(
+            new Error('Logo/image size must be less than 10 MB.'),
+        );
+    }
+
+    return new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+            if (typeof reader.result === 'string') {
+                resolve(reader.result);
+            } else {
+                reject(new Error('Unable to read image.'));
+            }
+        };
+        reader.onerror = () =>
+            reject(reader.error || new Error('Image reading failed.'));
+        reader.readAsDataURL(file);
+    });
+}
+
 export default function DesignEditorModal({
     productId,
     productSlug,
@@ -118,7 +183,13 @@ export default function DesignEditorModal({
 }: DesignEditorModalProps) {
     const canvasElementRef = useRef<HTMLCanvasElement>(null);
     const imageInputRef = useRef<HTMLInputElement>(null);
+    const replaceImageInputRef = useRef<HTMLInputElement>(null);
+    const designImportInputRef = useRef<HTMLInputElement>(null);
     const fabricCanvasRef = useRef<FabricCanvas | null>(null);
+    const originalDesignSourcesRef = useRef<Map<string, string>>(new Map());
+    const ocrAbortControllerRef = useRef<AbortController | null>(null);
+    const ocrTargetImageIdRef = useRef<string | null>(null);
+    const logoTargetImageIdRef = useRef<string | null>(null);
     const restoringRef = useRef(false);
     const pendingHistoryRestoreRef = useRef(false);
     const textHistoryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -190,7 +261,46 @@ export default function DesignEditorModal({
 
     const [exporting, setExporting] = useState(false);
     const [downloading, setDownloading] = useState(false);
+    const [importingDesign, setImportingDesign] = useState(false);
+    const [mobileDrawer, setMobileDrawer] = useState<'none' | 'layers' | 'properties'>('none');
+    const [templatePickerState, setTemplatePickerState] = useState<{
+        isOpen: boolean;
+        tab: 'templates' | 'samples';
+    }>({
+        isOpen: false,
+        tab: 'templates',
+    });
     const [editorError, setEditorError] = useState<string | null>(null);
+    const [editorWarning, setEditorWarning] = useState<string | null>(null);
+
+    // OCR extraction & review state
+    const [isOcrModalOpen, setIsOcrModalOpen] = useState(false);
+    const [ocrProgress, setOcrProgress] = useState<OcrProgressState>({
+        active: false,
+        status: '',
+        progress: 0,
+    });
+    const [ocrLines, setOcrLines] = useState<OcrDetectedLine[]>([]);
+    const [ocrError, setOcrError] = useState<string | null>(null);
+    const [ocrUsedInverted, setOcrUsedInverted] = useState(false);
+    const [ocrScanMode, setOcrScanMode] = useState<OcrScanMode>('auto');
+    const [ocrContrastMode, setOcrContrastMode] =
+        useState<OcrContrastMode>('auto');
+
+    // Logo extraction & background cleanup modal state
+    const [logoModalState, setLogoModalState] = useState<{
+        isOpen: boolean;
+        mode: LogoModalMode;
+        sourceDataUrl: string | null;
+        naturalWidth: number;
+        naturalHeight: number;
+    }>({
+        isOpen: false,
+        mode: 'extract',
+        sourceDataUrl: null,
+        naturalWidth: 0,
+        naturalHeight: 0,
+    });
 
     const canvasSize = getDisplayCanvasSize(activeDimensions);
     const exportDims = getExportDimensions(activeDimensions);
@@ -231,17 +341,22 @@ export default function DesignEditorModal({
                     }
 
                     const type = object.type || 'object';
-                    const name =
+                    const defaultName =
                         type === 'i-text'
                             ? ((object as IText).text || 'Text').split('\n')[0] || 'Text'
                             : type === 'image'
                                 ? `Image ${index + 1}`
                                 : `${type.charAt(0).toUpperCase()}${type.slice(1)} ${index + 1}`;
+                    const name =
+                        type === 'i-text'
+                            ? defaultName
+                            : editorObject.editorName || defaultName;
 
                     return {
                         id: editorObject.editorId,
                         name,
                         type,
+                        role: editorObject.editorRole,
                         visible: object.visible !== false,
                         locked: Boolean(object.lockMovementX && object.lockMovementY),
                     };
@@ -303,6 +418,11 @@ export default function DesignEditorModal({
                     kind: 'image',
                     opacity: typeof imgObj.opacity === 'number' ? imgObj.opacity : 1,
                     effectiveDpi,
+                    role: activeObject.editorRole,
+                    hasOriginalBackup: Boolean(
+                        activeObject.editorId &&
+                            originalDesignSourcesRef.current.has(activeObject.editorId),
+                    ),
                 });
             } else if (
                 activeObject.type === 'rect' ||
@@ -430,13 +550,19 @@ export default function DesignEditorModal({
             const currentSide = activeSideRef.current;
             const initialJson = sidesRef.current[currentSide];
             if (initialJson) {
+                const normalizedJson = normalizeFabricJsonBackground(initialJson);
                 restoringRef.current = true;
                 try {
-                    await canvas.loadFromJSON(initialJson);
+                    await canvas.loadFromJSON(normalizedJson);
                     if (!canvas.backgroundColor) {
                         canvas.backgroundColor = '#ffffff';
                     }
                     if (!cancelled) {
+                        setBackgroundColor(
+                            typeof canvas.backgroundColor === 'string'
+                                ? canvas.backgroundColor
+                                : '#ffffff',
+                        );
                         canvas.renderAll();
                     }
                 } finally {
@@ -494,6 +620,21 @@ export default function DesignEditorModal({
         syncSelection,
     ]);
 
+    const loadNormalizedJsonOntoCanvas = useCallback(
+        async (canvas: FabricCanvas, rawJson: Record<string, unknown>) => {
+            await canvas.loadFromJSON(normalizeFabricJsonBackground(rawJson));
+            if (!canvas.backgroundColor) {
+                canvas.backgroundColor = '#ffffff';
+            }
+            const nextBg =
+                typeof canvas.backgroundColor === 'string'
+                    ? canvas.backgroundColor
+                    : '#ffffff';
+            setBackgroundColor(nextBg);
+        },
+        [],
+    );
+
     const restoreHistory = useCallback(
         async (snapshot: string) => {
             const canvas = fabricCanvasRef.current;
@@ -504,10 +645,7 @@ export default function DesignEditorModal({
             try {
                 canvas.discardActiveObject();
                 const parsed = JSON.parse(snapshot) as Record<string, unknown>;
-                await canvas.loadFromJSON(parsed);
-                if (!canvas.backgroundColor) {
-                    canvas.backgroundColor = '#ffffff';
-                }
+                await loadNormalizedJsonOntoCanvas(canvas, parsed);
                 canvas.renderAll();
                 persistCurrentSideToRef(canvas);
                 syncLayers(canvas);
@@ -515,7 +653,7 @@ export default function DesignEditorModal({
                 restoringRef.current = false;
             }
         },
-        [persistCurrentSideToRef, syncLayers],
+        [loadNormalizedJsonOntoCanvas, persistCurrentSideToRef, syncLayers],
     );
 
     useEffect(() => {
@@ -561,10 +699,7 @@ export default function DesignEditorModal({
 
             const targetJson = sidesRef.current[nextSide];
             if (targetJson) {
-                await canvas.loadFromJSON(targetJson);
-                if (!canvas.backgroundColor) {
-                    canvas.backgroundColor = '#ffffff';
-                }
+                await loadNormalizedJsonOntoCanvas(canvas, targetJson);
             } else if (nextSide === 'back' && fallbackArtwork?.backFileId) {
                 try {
                     const backImg = await FabricImage.fromURL(
@@ -590,6 +725,11 @@ export default function DesignEditorModal({
             }
 
             canvas.renderAll();
+            setBackgroundColor(
+                typeof canvas.backgroundColor === 'string'
+                    ? canvas.backgroundColor
+                    : '#ffffff',
+            );
             activeSideRef.current = nextSide;
             setActiveSide(nextSide);
 
@@ -616,10 +756,7 @@ export default function DesignEditorModal({
         restoringRef.current = true;
         try {
             canvas.discardActiveObject();
-            await canvas.loadFromJSON(clonedFront);
-            if (!canvas.backgroundColor) {
-                canvas.backgroundColor = '#ffffff';
-            }
+            await loadNormalizedJsonOntoCanvas(canvas, clonedFront);
             // Regenerate editorIds for cloned objects on the back side.
             for (const obj of canvas.getObjects()) {
                 (obj as EditorObject).editorId = createEditorId();
@@ -742,35 +879,11 @@ export default function DesignEditorModal({
         if (!file) return;
 
         setEditorError(null);
-        const allowedTypes = ['image/png', 'image/jpeg', 'image/svg+xml'];
-        if (!allowedTypes.includes(file.type)) {
-            setEditorError('Please upload a PNG, JPG, JPEG, or SVG logo/image.');
-            return;
-        }
-
-        if (file.size > 10 * 1024 * 1024) {
-            setEditorError('Image size must be less than 10 MB.');
-            return;
-        }
-
         const canvas = fabricCanvasRef.current;
         if (!canvas) return;
 
         try {
-            const dataUrl = await new Promise<string>((resolve, reject) => {
-                const reader = new FileReader();
-                reader.onload = () => {
-                    if (typeof reader.result === 'string') {
-                        resolve(reader.result);
-                    } else {
-                        reject(new Error('Unable to read image.'));
-                    }
-                };
-                reader.onerror = () => {
-                    reject(reader.error || new Error('Image reading failed.'));
-                };
-                reader.readAsDataURL(file);
-            });
+            const dataUrl = await readLogoImageFileAsDataUrl(file);
 
             const image = await FabricImage.fromURL(dataUrl);
             if (!image.width || !image.height) {
@@ -796,6 +909,8 @@ export default function DesignEditorModal({
             });
 
             (image as EditorObject).editorId = createEditorId();
+            (image as EditorObject).editorName = 'Uploaded Image';
+            (image as EditorObject).editorRole = 'user-element';
             canvas.add(image);
             canvas.setActiveObject(image);
             canvas.renderAll();
@@ -805,6 +920,179 @@ export default function DesignEditorModal({
             console.error('Image upload failed:', error);
             setEditorError('Unable to load that image onto the canvas. Please try another file.');
         }
+    };
+
+    const loadImportedDesignFile = async (file: File) => {
+        const canvas = fabricCanvasRef.current;
+        if (!canvas || importingDesign) return;
+
+        setEditorError(null);
+        setEditorWarning(null);
+        setImportingDesign(true);
+
+        try {
+            const prepared = await prepareImportedDesignAsset(
+                file,
+                activeDimensions,
+                'trim',
+            );
+
+            const image = await FabricImage.fromURL(prepared.dataUrl);
+            if (!image.width || !image.height) {
+                throw new Error('Decoded image has invalid dimensions.');
+            }
+
+            const editorId = createEditorId();
+            const isCanvasCurrentlyEmpty = canvas.getObjects().length === 0;
+
+            image.set({
+                left: prepared.placement.left,
+                top: prepared.placement.top,
+                scaleX: prepared.placement.scaleX,
+                scaleY: prepared.placement.scaleY,
+                selectable: true,
+                evented: true,
+                hasControls: true,
+                hasBorders: true,
+            });
+            (image as EditorObject).editorId = editorId;
+            (image as EditorObject).editorName = 'Imported Design';
+            (image as EditorObject).editorRole = 'imported-design';
+
+            originalDesignSourcesRef.current.set(editorId, prepared.originalDataUrl);
+
+            if (
+                isCanvasCurrentlyEmpty &&
+                prepared.edgeBackgroundColor &&
+                (typeof canvas.backgroundColor !== 'string' ||
+                    canvas.backgroundColor.toLowerCase() === '#ffffff')
+            ) {
+                canvas.backgroundColor = prepared.edgeBackgroundColor;
+                setBackgroundColor(prepared.edgeBackgroundColor);
+            }
+
+            restoringRef.current = true;
+            try {
+                canvas.add(image);
+                if (!isCanvasCurrentlyEmpty) {
+                    canvas.sendObjectToBack(image);
+                }
+                canvas.setActiveObject(image);
+                canvas.renderAll();
+            } finally {
+                restoringRef.current = false;
+            }
+            syncLayers(canvas);
+            saveHistory(canvas);
+
+            const warningItems = [...prepared.placement.warnings];
+            if (prepared.wasOptimizedForStorage) {
+                warningItems.push(
+                    'High-resolution photo normalized to preserve >=300 DPI print clarity within browser storage limits.',
+                );
+            }
+            if (warningItems.length > 0) {
+                setEditorWarning(warningItems.join(' '));
+            }
+        } catch (err: unknown) {
+            const message =
+                err instanceof Error
+                    ? err.message
+                    : 'Unable to import that design file. Please upload a valid PNG or JPG.';
+            setEditorError(message);
+            throw err;
+        } finally {
+            setImportingDesign(false);
+        }
+    };
+
+    const importExistingDesign = async (event: ChangeEvent<HTMLInputElement>) => {
+        const file = event.target.files?.[0];
+        event.target.value = '';
+        if (!file) return;
+
+        try {
+            await loadImportedDesignFile(file);
+        } catch {
+            // Editor banner already reports the error message cleanly.
+        }
+    };
+
+    const handleImportSampleDesign = async (sample: SampleDesignItem) => {
+        const response = await fetch(sample.url);
+        if (!response.ok) {
+            throw new Error(
+                `Unable to load sample design "${sample.name}" (HTTP ${response.status}).`,
+            );
+        }
+        const blob = await response.blob();
+        const file = new File([blob], sample.filename, {
+            type: 'image/png',
+        });
+        await loadImportedDesignFile(file);
+    };
+
+    const applyTemplate = async (
+        template: TemplateDefinition,
+        applyBothSides: boolean,
+    ) => {
+        const canvas = fabricCanvasRef.current;
+        if (!canvas) return;
+
+        setEditorError(null);
+        setEditorWarning(null);
+
+        const built = template.buildSides(activeDimensions);
+        const targetSideJson =
+            activeSideRef.current === 'front'
+                ? built.front
+                : built.back ?? built.front;
+        const clonedTarget = JSON.parse(
+            JSON.stringify(targetSideJson),
+        ) as Record<string, unknown>;
+
+        restoringRef.current = true;
+        try {
+            canvas.discardActiveObject();
+            canvas.clear();
+            canvas.backgroundColor = '#ffffff';
+            await loadNormalizedJsonOntoCanvas(canvas, clonedTarget);
+            for (const obj of canvas.getObjects()) {
+                (obj as EditorObject).editorId = createEditorId();
+                obj.set({
+                    selectable: true,
+                    evented: true,
+                    hasControls: true,
+                    hasBorders: true,
+                });
+            }
+            canvas.renderAll();
+        } finally {
+            restoringRef.current = false;
+        }
+
+        if (applyBothSides) {
+            if (activeSideRef.current === 'front' && built.back) {
+                const clonedBack = JSON.parse(
+                    JSON.stringify(built.back),
+                ) as Record<string, unknown>;
+                sidesRef.current.back = clonedBack;
+                setHasBackArtwork(hasVisibleArtwork(clonedBack));
+                resetBackHistory(JSON.stringify(clonedBack));
+            } else if (activeSideRef.current === 'back') {
+                const clonedFront = JSON.parse(
+                    JSON.stringify(built.front),
+                ) as Record<string, unknown>;
+                sidesRef.current.front = clonedFront;
+                resetFrontHistory(JSON.stringify(clonedFront));
+                if (built.back) {
+                    setHasBackArtwork(true);
+                }
+            }
+        }
+
+        syncLayers(canvas);
+        saveHistory(canvas);
     };
 
     const deleteSelected = useCallback(() => {
@@ -1072,7 +1360,7 @@ export default function DesignEditorModal({
         saveHistory(canvas);
     };
 
-    const fitImageToBounds = (mode: 'safe' | 'bleed') => {
+    const fitImageToBounds = (mode: DesignFitMode) => {
         const canvas = fabricCanvasRef.current;
         const object = canvas?.getActiveObject();
         if (!canvas || !object || object.type !== 'image') return;
@@ -1083,12 +1371,14 @@ export default function DesignEditorModal({
         const box =
             mode === 'safe'
                 ? getSafeDisplayBounds(activeDimensions)
-                : { left: 0, top: 0, width: canvasSize.width, height: canvasSize.height };
+                : mode === 'trim'
+                  ? getTrimDisplayBounds(activeDimensions)
+                  : { left: 0, top: 0, width: canvasSize.width, height: canvasSize.height };
 
         const scale =
-            mode === 'safe'
-                ? Math.min(box.width / img.width, box.height / img.height)
-                : Math.max(box.width / img.width, box.height / img.height);
+            mode === 'bleed'
+                ? Math.max(box.width / img.width, box.height / img.height)
+                : Math.min(box.width / img.width, box.height / img.height);
 
         img.set({
             scaleX: scale,
@@ -1100,6 +1390,601 @@ export default function DesignEditorModal({
         canvas.renderAll();
         syncLayers(canvas);
         saveHistory(canvas);
+    };
+
+    const resolveTargetImageForProcessing = useCallback((): FabricImage | null => {
+        const canvas = fabricCanvasRef.current;
+        if (!canvas) return null;
+
+        const active = canvas.getActiveObject();
+        if (active && active.type === 'image') {
+            return active as FabricImage;
+        }
+
+        const objects = canvas.getObjects();
+        const imported = objects.find(
+            (obj) =>
+                obj.type === 'image' &&
+                (obj as EditorObject).editorRole === 'imported-design',
+        );
+        if (imported) return imported as FabricImage;
+
+        const fallbackImg = objects.find((obj) => obj.type === 'image');
+        return fallbackImg ? (fallbackImg as FabricImage) : null;
+    }, []);
+
+    const executeOcrScan = async (
+        targetImg: FabricImage,
+        scanMode: OcrScanMode,
+        contrastMode: OcrContrastMode,
+    ) => {
+        const canvas = fabricCanvasRef.current;
+        if (!canvas) return;
+
+        const targetId = (targetImg as EditorObject).editorId || createEditorId();
+        (targetImg as EditorObject).editorId = targetId;
+        ocrTargetImageIdRef.current = targetId;
+
+        if (ocrAbortControllerRef.current) {
+            ocrAbortControllerRef.current.abort();
+        }
+        const abortController = new AbortController();
+        ocrAbortControllerRef.current = abortController;
+
+        setOcrScanMode(scanMode);
+        setOcrContrastMode(contrastMode);
+        setOcrError(null);
+        setOcrLines([]);
+        setOcrProgress({
+            active: true,
+            status: 'Preparing image for OCR...',
+            progress: 5,
+        });
+        setIsOcrModalOpen(true);
+
+        try {
+            // Prefer unmasked original image backup if available so re-scans still see original pixels.
+            const backupSrc = originalDesignSourcesRef.current.get(targetId);
+            let sourceEl: HTMLImageElement | HTMLCanvasElement;
+            let naturalWidth = targetImg.width || 0;
+            let naturalHeight = targetImg.height || 0;
+
+            if (backupSrc) {
+                const backupImg = await new Promise<HTMLImageElement>(
+                    (resolve, reject) => {
+                        const imgEl = new Image();
+                        imgEl.onload = () => resolve(imgEl);
+                        imgEl.onerror = () =>
+                            reject(new Error('Failed to load original image pixels.'));
+                        imgEl.src = backupSrc;
+                    },
+                );
+                sourceEl = backupImg;
+                naturalWidth = backupImg.naturalWidth || backupImg.width;
+                naturalHeight = backupImg.naturalHeight || backupImg.height;
+            } else {
+                const rawEl = targetImg.getElement();
+                if (
+                    !(rawEl instanceof HTMLImageElement) &&
+                    !(rawEl instanceof HTMLCanvasElement)
+                ) {
+                    throw new Error('Selected image source cannot be read for OCR.');
+                }
+                sourceEl = rawEl;
+                if (rawEl instanceof HTMLImageElement) {
+                    naturalWidth = rawEl.naturalWidth || targetImg.width || 0;
+                    naturalHeight = rawEl.naturalHeight || targetImg.height || 0;
+                }
+            }
+
+            if (!naturalWidth || !naturalHeight) {
+                throw new Error('Image dimensions are invalid for OCR.');
+            }
+
+            const result = await runOcrExtraction({
+                sourceImage: sourceEl,
+                naturalWidth,
+                naturalHeight,
+                imageTransform: {
+                    left: targetImg.left || 0,
+                    top: targetImg.top || 0,
+                    scaleX: targetImg.scaleX || 1,
+                    scaleY: targetImg.scaleY || 1,
+                    angle: targetImg.angle || 0,
+                },
+                scanMode,
+                contrastMode,
+                signal: abortController.signal,
+                onProgress: (status, progress) => {
+                    if (ocrAbortControllerRef.current !== abortController) return;
+                    setOcrProgress({ active: true, status, progress });
+                },
+            });
+
+            if (ocrAbortControllerRef.current !== abortController) {
+                return;
+            }
+
+            if (!originalDesignSourcesRef.current.has(targetId)) {
+                originalDesignSourcesRef.current.set(targetId, result.sourceDataUrl);
+            }
+
+            setOcrUsedInverted(result.usedInvertedPass);
+            setOcrLines(result.lines);
+            setOcrProgress({ active: false, status: 'Complete', progress: 100 });
+        } catch (err: unknown) {
+            if (ocrAbortControllerRef.current !== abortController) {
+                return;
+            }
+            if (err instanceof DOMException && err.name === 'AbortError') {
+                setOcrProgress({ active: false, status: 'Cancelled', progress: 0 });
+                setIsOcrModalOpen(false);
+                return;
+            }
+            const msg =
+                err instanceof Error ? err.message : 'OCR extraction failed.';
+            setOcrError(msg);
+            setOcrProgress({ active: false, status: 'Failed', progress: 0 });
+        } finally {
+            if (ocrAbortControllerRef.current === abortController) {
+                ocrAbortControllerRef.current = null;
+            }
+        }
+    };
+
+    const handleStartOcr = () => {
+        setEditorError(null);
+        const targetImg = resolveTargetImageForProcessing();
+        if (!targetImg) {
+            setEditorError(
+                'Import an existing design or upload an image first before extracting editable text.',
+            );
+            return;
+        }
+        void executeOcrScan(targetImg, ocrScanMode, ocrContrastMode);
+    };
+
+    const handleCancelOcr = () => {
+        if (ocrAbortControllerRef.current) {
+            ocrAbortControllerRef.current.abort();
+            ocrAbortControllerRef.current = null;
+        }
+        setOcrProgress({ active: false, status: 'Cancelled', progress: 0 });
+        setIsOcrModalOpen(false);
+    };
+
+    const handleApplyOcrLines = async ({
+        lines,
+        replaceExistingOcr,
+    }: {
+        lines: OcrDetectedLine[];
+        replaceExistingOcr: boolean;
+    }) => {
+        const canvas = fabricCanvasRef.current;
+        if (!canvas || lines.length === 0) return;
+
+        const targetId = ocrTargetImageIdRef.current;
+        const targetImg = targetId
+            ? (findObjectById(canvas, targetId) as FabricImage | undefined)
+            : resolveTargetImageForProcessing();
+
+        setIsOcrModalOpen(false);
+        setEditorError(null);
+
+        try {
+            let maskedDataUrl: string | null = null;
+            const linesToMask = lines.filter((l) => l.maskBackground);
+
+            if (targetImg && linesToMask.length > 0) {
+                const resolvedId =
+                    (targetImg as EditorObject).editorId || createEditorId();
+                (targetImg as EditorObject).editorId = resolvedId;
+                const backupSrc =
+                    originalDesignSourcesRef.current.get(resolvedId) ||
+                    targetImg.getSrc();
+
+                const sourceEl = await new Promise<HTMLImageElement>(
+                    (resolve, reject) => {
+                        const imgEl = new Image();
+                        imgEl.onload = () => resolve(imgEl);
+                        imgEl.onerror = () =>
+                            reject(new Error('Failed to load image for text masking.'));
+                        imgEl.src = backupSrc;
+                    },
+                );
+                if (!originalDesignSourcesRef.current.has(resolvedId)) {
+                    originalDesignSourcesRef.current.set(resolvedId, backupSrc);
+                }
+
+                const natW = sourceEl.naturalWidth || sourceEl.width;
+                const natH = sourceEl.naturalHeight || sourceEl.height;
+                maskedDataUrl = maskRegionsToDataUrl(
+                    sourceEl,
+                    natW,
+                    natH,
+                    linesToMask.map((l) => ({ bbox: l.bbox })),
+                );
+            }
+
+            if (targetImg && maskedDataUrl) {
+                await targetImg.setSrc(maskedDataUrl);
+            }
+
+            const existingCanvasTextBoxes = canvas
+                .getObjects()
+                .filter(
+                    (obj) =>
+                        obj.type === 'i-text' &&
+                        (!replaceExistingOcr ||
+                            (obj as EditorObject).editorRole !== 'ocr-text'),
+                )
+                .map((obj) => {
+                    const rect = obj.getBoundingRect();
+                    return {
+                        text: (obj as IText).text || '',
+                        left: rect.left,
+                        top: rect.top,
+                        width: rect.width,
+                        height: rect.height,
+                    };
+                });
+
+            const filteredLines = replaceExistingOcr
+                ? lines
+                : filterCandidatesAgainstExistingText(lines, existingCanvasTextBoxes);
+
+            let firstAddedText: IText | null = null;
+
+            restoringRef.current = true;
+            try {
+                if (replaceExistingOcr) {
+                    const oldOcr = canvas
+                        .getObjects()
+                        .filter(
+                            (obj) =>
+                                obj.type === 'i-text' &&
+                                (obj as EditorObject).editorRole === 'ocr-text',
+                        );
+                    for (const oldObj of oldOcr) {
+                        canvas.remove(oldObj);
+                    }
+                }
+
+                const targetAngle = targetImg?.angle || 0;
+
+                for (const line of filteredLines) {
+                    const textObj = new IText(line.text, {
+                        left: line.canvasLeft,
+                        top: line.canvasTop,
+                        fontSize: line.fontSize,
+                        fontFamily: 'Inter',
+                        fontWeight: line.fontWeight,
+                        textAlign: line.textAlign,
+                        fill: line.fill,
+                        angle: targetAngle,
+                    });
+                    (textObj as EditorObject).editorId = createEditorId();
+                    (textObj as EditorObject).editorName = line.text.slice(0, 32);
+                    (textObj as EditorObject).editorRole = 'ocr-text';
+                    canvas.add(textObj);
+                    if (!firstAddedText) {
+                        firstAddedText = textObj;
+                    }
+                }
+
+                if (firstAddedText) {
+                    canvas.setActiveObject(firstAddedText);
+                }
+                canvas.renderAll();
+            } finally {
+                restoringRef.current = false;
+            }
+
+            syncLayers(canvas);
+            saveHistory(canvas);
+
+            const skippedDuplicates = lines.length - filteredLines.length;
+            if (skippedDuplicates > 0) {
+                setEditorWarning(
+                    `Added ${filteredLines.length} editable text layer(s) and skipped ${skippedDuplicates} duplicate overlapping text line(s).`,
+                );
+            } else if (lines.some((l) => !l.maskBackground)) {
+                setEditorWarning(
+                    'Some complex-background text regions were kept unmasked. Move or edit the extracted text layers directly, or use Undo / Background Cleanup.',
+                );
+            }
+        } catch (err: unknown) {
+            const msg =
+                err instanceof Error
+                    ? err.message
+                    : 'Failed to apply OCR text layers.';
+            setEditorError(msg);
+        }
+    };
+
+    const restoreOriginalSelectedImage = async () => {
+        const canvas = fabricCanvasRef.current;
+        const object = canvas?.getActiveObject();
+        if (!canvas || !object || object.type !== 'image') return;
+
+        const editorId = (object as EditorObject).editorId;
+        if (!editorId) return;
+        const originalSrc = originalDesignSourcesRef.current.get(editorId);
+        if (!originalSrc) return;
+
+        restoringRef.current = true;
+        try {
+            await (object as FabricImage).setSrc(originalSrc);
+            object.setCoords();
+            canvas.renderAll();
+        } finally {
+            restoringRef.current = false;
+        }
+        syncLayers(canvas);
+        saveHistory(canvas);
+    };
+
+    const openLogoModal = (mode: LogoModalMode, explicitImage?: FabricImage | null) => {
+        setEditorError(null);
+        const targetImg = explicitImage || resolveTargetImageForProcessing();
+        if (!targetImg) {
+            setEditorError(
+                'Import a design or select an image/logo layer first.',
+            );
+            return;
+        }
+
+        const targetId = (targetImg as EditorObject).editorId || createEditorId();
+        (targetImg as EditorObject).editorId = targetId;
+        logoTargetImageIdRef.current = targetId;
+
+        const src = targetImg.getSrc();
+        const el = targetImg.getElement();
+        const natW =
+            el instanceof HTMLImageElement
+                ? el.naturalWidth || targetImg.width || 1
+                : targetImg.width || 1;
+        const natH =
+            el instanceof HTMLImageElement
+                ? el.naturalHeight || targetImg.height || 1
+                : targetImg.height || 1;
+
+        setLogoModalState({
+            isOpen: true,
+            mode,
+            sourceDataUrl: src,
+            naturalWidth: natW,
+            naturalHeight: natH,
+        });
+    };
+
+    const handleApplyLogoExtract = async ({
+        logoDataUrl,
+        cropRect,
+        maskSourceRegion,
+    }: {
+        logoDataUrl: string;
+        cropRect: CropRect;
+        maskSourceRegion: boolean;
+    }) => {
+        const canvas = fabricCanvasRef.current;
+        if (!canvas) return;
+
+        const targetId = logoTargetImageIdRef.current;
+        const targetImg = targetId
+            ? (findObjectById(canvas, targetId) as FabricImage | undefined)
+            : resolveTargetImageForProcessing();
+
+        setLogoModalState((prev) => ({ ...prev, isOpen: false }));
+        setEditorError(null);
+
+        try {
+            let maskedSourceUrl: string | null = null;
+            if (targetImg && maskSourceRegion) {
+                const resolvedId =
+                    (targetImg as EditorObject).editorId || createEditorId();
+                (targetImg as EditorObject).editorId = resolvedId;
+                const currentSrc = targetImg.getSrc();
+                if (!originalDesignSourcesRef.current.has(resolvedId)) {
+                    originalDesignSourcesRef.current.set(resolvedId, currentSrc);
+                }
+
+                const sourceEl = await new Promise<HTMLImageElement>(
+                    (resolve, reject) => {
+                        const imgEl = new Image();
+                        imgEl.onload = () => resolve(imgEl);
+                        imgEl.onerror = () =>
+                            reject(new Error('Failed to load background for logo masking.'));
+                        imgEl.src = currentSrc;
+                    },
+                );
+                const natW = sourceEl.naturalWidth || sourceEl.width;
+                const natH = sourceEl.naturalHeight || sourceEl.height;
+
+                maskedSourceUrl = maskRegionsToDataUrl(sourceEl, natW, natH, [
+                    {
+                        bbox: {
+                            x0: cropRect.x,
+                            y0: cropRect.y,
+                            x1: cropRect.x + cropRect.width,
+                            y1: cropRect.y + cropRect.height,
+                        },
+                        padding: 2,
+                    },
+                ]);
+            }
+
+            const logoImage = await FabricImage.fromURL(logoDataUrl);
+            if (!logoImage.width || !logoImage.height) {
+                throw new Error('Extracted logo has invalid dimensions.');
+            }
+
+            const safe = getSafeDisplayBounds(activeDimensions);
+            const placement = targetImg
+                ? mapImageBboxToCanvas(
+                      {
+                          x0: cropRect.x,
+                          y0: cropRect.y,
+                          x1: cropRect.x + cropRect.width,
+                          y1: cropRect.y + cropRect.height,
+                      },
+                      {
+                          left: targetImg.left || 0,
+                          top: targetImg.top || 0,
+                          scaleX: targetImg.scaleX || 1,
+                          scaleY: targetImg.scaleY || 1,
+                          angle: targetImg.angle || 0,
+                      },
+                  )
+                : {
+                      left: safe.left + 16,
+                      top: safe.top + 16,
+                      width: logoImage.width,
+                      height: logoImage.height,
+                  };
+
+            const scaleX = targetImg
+                ? targetImg.scaleX || 1
+                : Math.min((safe.width * 0.4) / logoImage.width, 1);
+            const scaleY = targetImg
+                ? targetImg.scaleY || 1
+                : Math.min((safe.height * 0.4) / logoImage.height, 1);
+
+            logoImage.set({
+                left: placement.left,
+                top: placement.top,
+                scaleX,
+                scaleY,
+                angle: targetImg?.angle || 0,
+                selectable: true,
+                evented: true,
+                hasControls: true,
+                hasBorders: true,
+            });
+            (logoImage as EditorObject).editorId = createEditorId();
+            (logoImage as EditorObject).editorName = 'Extracted Logo';
+            (logoImage as EditorObject).editorRole = 'extracted-logo';
+
+            restoringRef.current = true;
+            try {
+                if (targetImg && maskedSourceUrl) {
+                    await targetImg.setSrc(maskedSourceUrl);
+                }
+                canvas.add(logoImage);
+                canvas.setActiveObject(logoImage);
+                canvas.renderAll();
+            } finally {
+                restoringRef.current = false;
+            }
+            syncLayers(canvas);
+            saveHistory(canvas);
+        } catch (err: unknown) {
+            const msg =
+                err instanceof Error ? err.message : 'Logo extraction failed.';
+            setEditorError(msg);
+        }
+    };
+
+    const handleApplyLogoCleanup = async (cleanedDataUrl: string) => {
+        const canvas = fabricCanvasRef.current;
+        if (!canvas) return;
+
+        const targetId = logoTargetImageIdRef.current;
+        const targetImg = targetId
+            ? (findObjectById(canvas, targetId) as FabricImage | undefined)
+            : resolveTargetImageForProcessing();
+
+        setLogoModalState((prev) => ({ ...prev, isOpen: false }));
+        if (!targetImg) return;
+
+        try {
+            const resolvedId =
+                (targetImg as EditorObject).editorId || createEditorId();
+            (targetImg as EditorObject).editorId = resolvedId;
+            if (!originalDesignSourcesRef.current.has(resolvedId)) {
+                originalDesignSourcesRef.current.set(resolvedId, targetImg.getSrc());
+            }
+
+            const prevCenter = targetImg.getCenterPoint();
+            const prevScaleX = targetImg.scaleX || 1;
+            const prevScaleY = targetImg.scaleY || 1;
+
+            restoringRef.current = true;
+            try {
+                await targetImg.setSrc(cleanedDataUrl);
+                targetImg.set({ scaleX: prevScaleX, scaleY: prevScaleY });
+                targetImg.setPositionByOrigin(prevCenter, 'center', 'center');
+                targetImg.setCoords();
+                canvas.renderAll();
+            } finally {
+                restoringRef.current = false;
+            }
+            syncLayers(canvas);
+            saveHistory(canvas);
+        } catch (err: unknown) {
+            const msg =
+                err instanceof Error
+                    ? err.message
+                    : 'Failed to apply background cleanup.';
+            setEditorError(msg);
+        }
+    };
+
+    const handleReplaceSelectedImage = async (
+        event: ChangeEvent<HTMLInputElement>,
+    ) => {
+        const file = event.target.files?.[0];
+        event.target.value = '';
+        if (!file) return;
+
+        const canvas = fabricCanvasRef.current;
+        const active = canvas?.getActiveObject();
+        if (!canvas || !active || active.type !== 'image') return;
+
+        setEditorError(null);
+
+        try {
+            const dataUrl = await readLogoImageFileAsDataUrl(file);
+
+            const imgObj = active as FabricImage;
+            const prevPlacedWidth = imgObj.getScaledWidth();
+            const prevPlacedHeight = imgObj.getScaledHeight();
+            const prevCenter = imgObj.getCenterPoint();
+
+            restoringRef.current = true;
+            try {
+                await imgObj.setSrc(dataUrl);
+                const newW = imgObj.width || 1;
+                const newH = imgObj.height || 1;
+                const nextScale = Math.min(
+                    prevPlacedWidth / newW,
+                    prevPlacedHeight / newH,
+                );
+                imgObj.set({
+                    scaleX: nextScale,
+                    scaleY: nextScale,
+                });
+                imgObj.setPositionByOrigin(prevCenter, 'center', 'center');
+                imgObj.setCoords();
+
+                const editorObj = imgObj as EditorObject;
+                if (editorObj.editorId) {
+                    originalDesignSourcesRef.current.delete(editorObj.editorId);
+                }
+                editorObj.editorName = `Logo (${file.name.replace(/\.[^.]+$/, '').slice(0, 18)})`;
+                canvas.renderAll();
+            } finally {
+                restoringRef.current = false;
+            }
+            syncLayers(canvas);
+            saveHistory(canvas);
+        } catch (err: unknown) {
+            const msg =
+                err instanceof Error
+                    ? err.message
+                    : 'Unable to replace image with that file.';
+            setEditorError(msg);
+        }
     };
 
     // Keyboard shortcuts (Undo/Redo/Duplicate/Delete/Arrow-key nudge).
@@ -1377,7 +2262,7 @@ export default function DesignEditorModal({
                 onZoomChange={changeZoom}
             />
 
-            {/* Error Banner */}
+            {/* Error & Warning Banners */}
             {editorError && (
                 <div className="flex items-center justify-between border-b border-rose-200 bg-rose-50 px-5 py-2 text-xs text-rose-800">
                     <div className="flex items-center gap-2 font-medium">
@@ -1393,12 +2278,124 @@ export default function DesignEditorModal({
                     </button>
                 </div>
             )}
+            {editorWarning && (
+                <div className="flex items-center justify-between border-b border-amber-200 bg-amber-50 px-5 py-2 text-xs text-amber-900">
+                    <div className="flex items-center gap-2 font-medium">
+                        <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+                        <span>{editorWarning}</span>
+                    </div>
+                    <button
+                        type="button"
+                        onClick={() => setEditorWarning(null)}
+                        className="font-bold text-amber-700 hover:text-amber-900"
+                    >
+                        Dismiss
+                    </button>
+                </div>
+            )}
 
             {/* Main Studio Workspace */}
             <div className="flex min-h-0 flex-1">
                 {/* Left Tools Sidebar */}
-                <aside className="flex w-44 shrink-0 flex-col justify-between overflow-y-auto border-r border-gray-200 bg-white p-3">
+                <aside className="flex w-44 shrink-0 flex-col justify-between overflow-y-auto border-r border-gray-200 bg-white p-3 lg:w-48">
                     <div className="space-y-4">
+                        <div className="space-y-2">
+                            <h3 className="text-xs font-bold uppercase tracking-wider text-gray-700">
+                                Design Input
+                            </h3>
+
+                            <button
+                                type="button"
+                                disabled={importingDesign || ocrProgress.active}
+                                onClick={() =>
+                                    setTemplatePickerState({
+                                        isOpen: true,
+                                        tab: 'templates',
+                                    })
+                                }
+                                className="flex w-full items-center gap-2 rounded-lg border border-amber-300/80 bg-amber-50/70 px-3 py-2 text-left text-xs font-bold text-amber-950 hover:bg-amber-100/70 disabled:opacity-50"
+                            >
+                                <LayoutTemplate className="h-4 w-4 shrink-0 text-amber-700" />
+                                <div className="min-w-0">
+                                    <span className="block truncate">Templates &amp; Samples</span>
+                                    <span className="block text-[10px] font-medium text-amber-800/80">
+                                        Editable cards &amp; test PNGs
+                                    </span>
+                                </div>
+                            </button>
+
+                            <input
+                                ref={designImportInputRef}
+                                type="file"
+                                accept=".png,.jpg,.jpeg,image/png,image/jpeg"
+                                className="hidden"
+                                onChange={importExistingDesign}
+                            />
+                            <button
+                                type="button"
+                                disabled={importingDesign}
+                                onClick={() => designImportInputRef.current?.click()}
+                                className="flex w-full items-center gap-2 rounded-lg border border-emerald-600/40 bg-emerald-50/70 px-3 py-2 text-left text-xs font-bold text-emerald-950 hover:bg-emerald-100/70 disabled:opacity-50"
+                            >
+                                {importingDesign ? (
+                                    <Loader2 className="h-4 w-4 shrink-0 animate-spin text-emerald-700" />
+                                ) : (
+                                    <FileImage className="h-4 w-4 shrink-0 text-emerald-700" />
+                                )}
+                                <div className="min-w-0">
+                                    <span className="block truncate">
+                                        {importingDesign ? 'Importing...' : 'Import Design'}
+                                    </span>
+                                    <span className="block text-[10px] font-medium text-emerald-700/90">
+                                        PNG / JPG printable
+                                    </span>
+                                </div>
+                            </button>
+                            <button
+                                type="button"
+                                disabled={importingDesign || ocrProgress.active}
+                                onClick={handleStartOcr}
+                                className="flex w-full items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-left text-xs font-bold text-indigo-950 hover:bg-indigo-100/70 disabled:opacity-50"
+                            >
+                                {ocrProgress.active ? (
+                                    <Loader2 className="h-4 w-4 shrink-0 animate-spin text-indigo-700" />
+                                ) : (
+                                    <ScanText className="h-4 w-4 shrink-0 text-indigo-700" />
+                                )}
+                                <div className="min-w-0">
+                                    <span className="block truncate">
+                                        {ocrProgress.active ? 'Scanning...' : 'Extract Text (OCR)'}
+                                    </span>
+                                    <span className="block text-[10px] font-medium text-indigo-700/90">
+                                        Make image text editable
+                                    </span>
+                                </div>
+                            </button>
+
+                            <button
+                                type="button"
+                                disabled={importingDesign || ocrProgress.active}
+                                onClick={() => openLogoModal('extract')}
+                                className="flex w-full items-center gap-2 rounded-lg border border-gray-200 bg-white px-3 py-2 text-left text-xs font-bold text-gray-800 hover:border-emerald-600 hover:bg-emerald-50/40 disabled:opacity-50"
+                            >
+                                <Scissors className="h-4 w-4 shrink-0 text-emerald-700" />
+                                <div className="min-w-0">
+                                    <span className="block truncate">Extract Logo</span>
+                                    <span className="block text-[10px] font-medium text-gray-500">
+                                        Crop &amp; clean graphic
+                                    </span>
+                                </div>
+                            </button>
+
+                            <input
+                                ref={replaceImageInputRef}
+                                type="file"
+                                accept="image/png,image/jpeg,image/svg+xml"
+                                className="hidden"
+                                onChange={(e) => void handleReplaceSelectedImage(e)}
+                            />
+                        </div>
+
                         <div className="space-y-2">
                             <h3 className="text-xs font-bold uppercase tracking-wider text-gray-700">
                                 Add Elements
@@ -1545,15 +2542,23 @@ export default function DesignEditorModal({
                 </aside>
 
                 {/* Layers Sidebar */}
-                <LayersPanel
-                    layers={layers}
-                    selectedLayerId={selectedLayerId}
-                    onSelectLayer={selectLayer}
-                    onReorderLayer={reorderLayer}
-                    onToggleVisibility={toggleLayerVisibility}
-                    onToggleLock={toggleLayerLock}
-                    onDeleteLayer={deleteLayer}
-                />
+                <div
+                    className={`${
+                        mobileDrawer === 'layers'
+                            ? 'fixed inset-y-20 left-0 z-40 flex shadow-2xl'
+                            : 'hidden'
+                    } lg:static lg:z-auto lg:flex lg:shadow-none`}
+                >
+                    <LayersPanel
+                        layers={layers}
+                        selectedLayerId={selectedLayerId}
+                        onSelectLayer={selectLayer}
+                        onReorderLayer={reorderLayer}
+                        onToggleVisibility={toggleLayerVisibility}
+                        onToggleLock={toggleLayerLock}
+                        onDeleteLayer={deleteLayer}
+                    />
+                </div>
 
                 {/* Canvas Stage */}
                 <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-slate-200/80">
@@ -1577,7 +2582,7 @@ export default function DesignEditorModal({
 
                     {/* Bottom Status Strip */}
                     <div className="flex flex-wrap items-center justify-between gap-3 border-t border-gray-200 bg-white px-4 py-1.5 text-[11px] text-gray-500">
-                        <div className="flex items-center gap-3">
+                        <div className="flex flex-wrap items-center gap-2.5">
                             <span className="font-semibold text-gray-700">
                                 Editing: {activeSide === 'front' ? 'Front Side' : 'Back Side'}
                             </span>
@@ -1586,6 +2591,40 @@ export default function DesignEditorModal({
                                 Canvas: {activeDimensions.trimWidthMm}×{activeDimensions.trimHeightMm}mm (+
                                 {activeDimensions.bleedMm}mm bleed)
                             </span>
+                            <div className="flex items-center gap-1.5 lg:hidden">
+                                <button
+                                    type="button"
+                                    onClick={() =>
+                                        setMobileDrawer((prev) =>
+                                            prev === 'layers' ? 'none' : 'layers',
+                                        )
+                                    }
+                                    className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-bold ${
+                                        mobileDrawer === 'layers'
+                                            ? 'border-emerald-700 bg-emerald-50 text-emerald-900'
+                                            : 'border-gray-300 bg-white text-gray-700'
+                                    }`}
+                                >
+                                    <PanelLeft className="h-3 w-3" />
+                                    <span>Layers</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() =>
+                                        setMobileDrawer((prev) =>
+                                            prev === 'properties' ? 'none' : 'properties',
+                                        )
+                                    }
+                                    className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-bold ${
+                                        mobileDrawer === 'properties'
+                                            ? 'border-emerald-700 bg-emerald-50 text-emerald-900'
+                                            : 'border-gray-300 bg-white text-gray-700'
+                                    }`}
+                                >
+                                    <SlidersHorizontal className="h-3 w-3" />
+                                    <span>Properties</span>
+                                </button>
+                            </div>
                         </div>
                         <div className="flex items-center gap-2 text-emerald-700">
                             <CheckCircle2 className="h-3.5 w-3.5" />
@@ -1598,18 +2637,92 @@ export default function DesignEditorModal({
                 </main>
 
                 {/* Properties Sidebar */}
-                <PropertiesPanel
-                    style={selectedStyle}
-                    backgroundColor={backgroundColor}
-                    onBackgroundColorChange={updateBackgroundColor}
-                    onTextChange={updateSelectedText}
-                    onTextStyleChange={updateTextStyle}
-                    onShapeStyleChange={updateShapeStyle}
-                    onImageOpacityChange={updateImageOpacity}
-                    onFitImageToSafeZone={() => fitImageToBounds('safe')}
-                    onFillImageToBleed={() => fitImageToBounds('bleed')}
-                />
+                <div
+                    className={`${
+                        mobileDrawer === 'properties'
+                            ? 'fixed inset-y-20 right-0 z-40 flex shadow-2xl'
+                            : 'hidden'
+                    } lg:static lg:z-auto lg:flex lg:shadow-none`}
+                >
+                    <PropertiesPanel
+                        style={selectedStyle}
+                        backgroundColor={backgroundColor}
+                        onBackgroundColorChange={updateBackgroundColor}
+                        onTextChange={updateSelectedText}
+                        onTextStyleChange={updateTextStyle}
+                        onShapeStyleChange={updateShapeStyle}
+                        onImageOpacityChange={updateImageOpacity}
+                        onFitImageToTrim={() => fitImageToBounds('trim')}
+                        onFitImageToSafeZone={() => fitImageToBounds('safe')}
+                        onFillImageToBleed={() => fitImageToBounds('bleed')}
+                        onRestoreOriginalImage={() => void restoreOriginalSelectedImage()}
+                        onExtractLogoFromSelected={() => {
+                            const active = fabricCanvasRef.current?.getActiveObject();
+                            if (active && active.type === 'image') {
+                                openLogoModal('extract', active as FabricImage);
+                            }
+                        }}
+                        onCleanSelectedImageBackground={() => {
+                            const active = fabricCanvasRef.current?.getActiveObject();
+                            if (active && active.type === 'image') {
+                                openLogoModal('cleanup', active as FabricImage);
+                            }
+                        }}
+                        onReplaceSelectedImage={() => replaceImageInputRef.current?.click()}
+                    />
+                </div>
             </div>
+
+            <TemplatePickerModal
+                isOpen={templatePickerState.isOpen}
+                initialTab={templatePickerState.tab}
+                productSku={productSku}
+                productName={productName}
+                activeSide={activeSide}
+                onClose={() =>
+                    setTemplatePickerState((prev) => ({ ...prev, isOpen: false }))
+                }
+                onApplyTemplate={applyTemplate}
+                onImportSampleDesign={handleImportSampleDesign}
+            />
+
+            <LogoExtractorModal
+                isOpen={logoModalState.isOpen}
+                mode={logoModalState.mode}
+                sourceDataUrl={logoModalState.sourceDataUrl}
+                naturalWidth={logoModalState.naturalWidth}
+                naturalHeight={logoModalState.naturalHeight}
+                onClose={() =>
+                    setLogoModalState((prev) => ({ ...prev, isOpen: false }))
+                }
+                onApplyExtract={(res) => void handleApplyLogoExtract(res)}
+                onApplyCleanup={(url) => void handleApplyLogoCleanup(url)}
+            />
+
+            <OcrReviewModal
+                isOpen={isOcrModalOpen}
+                progressState={ocrProgress}
+                detectedLines={ocrLines}
+                error={ocrError}
+                usedInvertedPass={ocrUsedInverted}
+                hasExistingOcrLayers={layers.some((l) => l.role === 'ocr-text')}
+                scanMode={ocrScanMode}
+                contrastMode={ocrContrastMode}
+                onRescan={(nextScan, nextContrast) => {
+                    const targetImg = ocrTargetImageIdRef.current
+                        ? (findObjectById(
+                              fabricCanvasRef.current!,
+                              ocrTargetImageIdRef.current,
+                          ) as FabricImage | undefined)
+                        : resolveTargetImageForProcessing();
+                    if (targetImg) {
+                        void executeOcrScan(targetImg, nextScan, nextContrast);
+                    }
+                }}
+                onCancelOcr={handleCancelOcr}
+                onClose={() => setIsOcrModalOpen(false)}
+                onApply={(opts) => void handleApplyOcrLines(opts)}
+            />
         </div>
     );
 }

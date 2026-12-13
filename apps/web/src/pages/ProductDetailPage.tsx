@@ -367,7 +367,7 @@ export default function ProductDetailPage() {
   const handleEditorSave = (payload: EditorSavePayload) => {
     if (!product) return;
 
-    saveDesignForFileId(payload.frontFileId, {
+    const saveResult = saveDesignForFileId(payload.frontFileId, {
       document: payload.document,
       frontFileId: payload.frontFileId,
       backFileId: payload.backFileId,
@@ -395,9 +395,11 @@ export default function ProductDetailPage() {
     setIsProofApproved(true);
     setIsEditorOpen(false);
     setToastMessage(
-      `300 DPI custom design exported (${payload.exportDimensions.width}×${payload.exportDimensions.height} px) & attached!`,
+      saveResult.quotaExceeded
+        ? `300 DPI design exported (${payload.exportDimensions.width}×${payload.exportDimensions.height} px) & attached, but browser storage quota prevented saving an offline editable draft.`
+        : `300 DPI custom design exported (${payload.exportDimensions.width}×${payload.exportDimensions.height} px) & attached!`,
     );
-    setTimeout(() => setToastMessage(null), 4500);
+    setTimeout(() => setToastMessage(null), saveResult.quotaExceeded ? 7000 : 4500);
   };
 
   const handleAddToCart = async () => {

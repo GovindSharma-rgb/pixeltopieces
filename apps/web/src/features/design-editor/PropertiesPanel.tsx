@@ -3,8 +3,12 @@ import {
     AlignLeft,
     AlignRight,
     Bold,
+    Eraser,
     Italic,
     Maximize,
+    Replace,
+    RotateCcw,
+    Scissors,
     Underline,
 } from 'lucide-react';
 
@@ -75,8 +79,13 @@ interface PropertiesPanelProps {
         >,
     ) => void;
     onImageOpacityChange: (opacity: number) => void;
+    onFitImageToTrim: () => void;
     onFitImageToSafeZone: () => void;
     onFillImageToBleed: () => void;
+    onRestoreOriginalImage?: () => void;
+    onExtractLogoFromSelected?: () => void;
+    onCleanSelectedImageBackground?: () => void;
+    onReplaceSelectedImage?: () => void;
 }
 
 export default function PropertiesPanel({
@@ -87,8 +96,13 @@ export default function PropertiesPanel({
     onTextStyleChange,
     onShapeStyleChange,
     onImageOpacityChange,
+    onFitImageToTrim,
     onFitImageToSafeZone,
     onFillImageToBleed,
+    onRestoreOriginalImage,
+    onExtractLogoFromSelected,
+    onCleanSelectedImageBackground,
+    onReplaceSelectedImage,
 }: PropertiesPanelProps) {
     return (
         <aside className="flex w-64 shrink-0 flex-col gap-5 overflow-y-auto border-l border-gray-200 bg-white p-3.5">
@@ -537,6 +551,44 @@ export default function PropertiesPanel({
                     )}
 
                     <div className="space-y-1.5">
+                        {onExtractLogoFromSelected && (
+                            <button
+                                type="button"
+                                onClick={onExtractLogoFromSelected}
+                                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-2 text-xs font-bold text-indigo-900 hover:bg-indigo-100"
+                            >
+                                <Scissors className="h-3.5 w-3.5" />
+                                <span>Extract / Crop Logo</span>
+                            </button>
+                        )}
+                        {onCleanSelectedImageBackground && (
+                            <button
+                                type="button"
+                                onClick={onCleanSelectedImageBackground}
+                                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100"
+                            >
+                                <Eraser className="h-3.5 w-3.5" />
+                                <span>Clean Background / Eraser</span>
+                            </button>
+                        )}
+                        {onReplaceSelectedImage && (
+                            <button
+                                type="button"
+                                onClick={onReplaceSelectedImage}
+                                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs font-semibold text-gray-800 hover:bg-gray-50"
+                            >
+                                <Replace className="h-3.5 w-3.5" />
+                                <span>Replace Logo / Image</span>
+                            </button>
+                        )}
+                        <button
+                            type="button"
+                            onClick={onFitImageToTrim}
+                            className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-gray-300 px-3 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-50"
+                        >
+                            <Maximize className="h-3.5 w-3.5" />
+                            <span>Fit Inside Trim Box</span>
+                        </button>
                         <button
                             type="button"
                             onClick={onFitImageToSafeZone}
@@ -552,6 +604,16 @@ export default function PropertiesPanel({
                         >
                             Fill Full Bleed Background
                         </button>
+                        {style.hasOriginalBackup && onRestoreOriginalImage && (
+                            <button
+                                type="button"
+                                onClick={onRestoreOriginalImage}
+                                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+                            >
+                                <RotateCcw className="h-3.5 w-3.5" />
+                                <span>Restore Original Background</span>
+                            </button>
+                        )}
                     </div>
 
                     <div className="space-y-1">

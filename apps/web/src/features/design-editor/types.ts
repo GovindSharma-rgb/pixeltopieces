@@ -1,5 +1,14 @@
 export type EditorSide = 'front' | 'back';
 
+export type EditorObjectRole =
+    | 'imported-design'
+    | 'ocr-text'
+    | 'extracted-logo'
+    | 'template-element'
+    | 'user-element';
+
+export type DesignFitMode = 'trim' | 'safe' | 'bleed';
+
 export interface ProductDimensions {
     trimWidthMm: number;
     trimHeightMm: number;
@@ -46,6 +55,7 @@ export interface EditorLayer {
     id: string;
     name: string;
     type: string;
+    role?: EditorObjectRole;
     visible: boolean;
     locked: boolean;
 }
@@ -80,6 +90,57 @@ export interface SelectedObjectStyle {
     rx: number;
     opacity: number;
     effectiveDpi?: number | null;
+    role?: EditorObjectRole;
+    hasOriginalBackup?: boolean;
+}
+
+export interface PixelBbox {
+    x0: number;
+    y0: number;
+    x1: number;
+    y1: number;
+}
+
+export type BackgroundComplexity = 'simple' | 'moderate' | 'complex';
+
+export interface OcrDetectedLine {
+    id: string;
+    text: string;
+    confidence: number;
+    bbox: PixelBbox;
+    canvasLeft: number;
+    canvasTop: number;
+    canvasWidth: number;
+    canvasHeight: number;
+    fontSize: number;
+    fontWeight: 'normal' | 'bold';
+    textAlign: 'left' | 'center' | 'right';
+    fill: string;
+    backgroundColor: string;
+    backgroundStdDev: number;
+    backgroundComplexity: BackgroundComplexity;
+    included: boolean;
+    maskBackground: boolean;
+}
+
+export interface OcrProgressState {
+    active: boolean;
+    status: string;
+    progress: number;
+}
+
+export interface TemplateDefinition {
+    id: string;
+    name: string;
+    category: 'visiting-card' | 'letterhead' | 'flyer' | 'envelope';
+    sku: string;
+    description: string;
+    accentColor: string;
+    tags: string[];
+    buildSides: (dimensions: ProductDimensions) => {
+        front: Record<string, unknown>;
+        back: Record<string, unknown> | null;
+    };
 }
 
 export interface PreflightSummary {
